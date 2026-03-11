@@ -1,0 +1,615 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
+    <title>LUMINA POP · toque nas bolhas</title>
+    <style>
+        * {
+            margin: 0;
+            padding: 0;
+            box-sizing: border-box;
+            user-select: none;
+            -webkit-tap-highlight-color: transparent;
+            touch-action: none; /* previne scroll/zoom durante o jogo */
+        }
+        body {
+            background: #0b0d17;
+            min-height: 100vh;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            font-family: 'Segoe UI', 'Poppins', -apple-system, BlinkMacSystemFont, system-ui, sans-serif;
+            overflow: hidden;
+            touch-action: none;
+        }
+        canvas {
+            display: block;
+            width: 100vw;
+            height: 100vh;
+            box-shadow: 0 0 40px rgba(0, 0, 0, 0.8);
+            transition: box-shadow 0.3s ease;
+        }
+        /* mensagem sutil para toque (some depois do início) */
+        .hint {
+            position: fixed;
+            bottom: 24px;
+            left: 0;
+            right: 0;
+            text-align: center;
+            color: rgba(255, 255, 255, 0.5);
+            font-size: 14px;
+            letter-spacing: 1px;
+            text-transform: uppercase;
+            font-weight: 300;
+            text-shadow: 0 2px 10px rgba(0,0,0,0.5);
+            pointer-events: none;
+            z-index: 10;
+            transition: opacity 0.4s;
+            backdrop-filter: blur(4px);
+            width: fit-content;
+            margin: 0 auto;
+            padding: 8px 20px;
+            border-radius: 40px;
+            background: rgba(10, 10, 20, 0.3);
+            border: 1px solid rgba(255,255,255,0.1);
+        }
+    </style>
+</head>
+<body>
+    <div class="hint" id="hintMessage">✦ toque nas bolhas ✦</div>
+    <canvas id="gameCanvas"></canvas>
+
+    <script>
+        (function() {
+            "use strict";
+
+            // ----- configuração visual e constantes -----
+            const MAX_LIVES = 3;
+            const INIT_SPAWN_INTERVAL = 850;        // ms
+            const MIN_SPAWN_INTERVAL = 240;
+            const BUBBLE_MAX_AGE = 5200;             // ms até encolher/desaparecer
+            const MAX_BUBBLES = 35;
+            const MAX_PARTICLES = 280;
+            const PARTICLE_COUNT_PER_POP = 14;
+            const BASE_BUBBLE_RADIUS = { min: 28, max: 62 };
+            const DRIFT_FORCE = 0.18;                 // suavidade do movimento
+
+            // paleta etérea (neon pastel)
+            const COLOR_PALETTE = [
+                '#FF8A9F', // rosa claro
+                '#9B9BFF', // lilás
+                '#7DE5D6', // menta
+                '#FFD966', // mel
+                '#C0A0F0', // uva
+                '#FF9F7C', // pêssego
+                '#A6D0FA', // céu
+                '#F9B8D4', // chiclete
+                '#B1E68F', // lima
+                '#F6AE9D'  // coral
+            ];
+
+            // ----- elementos do DOM e canvas -----
+            const canvas = document.getElementById('gameCanvas');
+            const ctx = canvas.getContext('2d');
+            const hintEl = document.getElementById('hintMessage');
+
+            // ----- estado do jogo -----
+            let gameState = 'start';            // 'start', 'playing', 'gameover'
+            let score = 0;
+            let lives = MAX_LIVES;
+            let bubbles = [];
+            let particles = [];
+            let stars = [];
+
+            // variáveis de tempo
+            let lastSpawnTime = 0;
+            let lastFrameTime = 0;
+            let spawnInterval = INIT_SPAWN_INTERVAL;
+            let animFrame = null;
+            let canvasWidth = 0, canvasHeight = 0;
+
+            // botões (posições calculadas no draw)
+            let startButtonRect = { x: 0, y: 0, w: 200, h: 64 };
+            let restartButtonRect = { x: 0, y: 0, w: 200, h: 64 };
+
+            // ----- funções auxiliares -----
+            function random(min, max) {
+                return Math.random() * (max - min) + min;
+            }
+
+            function randomInt(min, max) {
+                return Math.floor(Math.random() * (max - min + 1)) + min;
+            }
+
+            // cria campo de estrelas (fundo cintilante)
+            function initStars(count = 80) {
+                stars = [];
+                for (let i = 0; i < count; i++) {
+                    stars.push({
+                        x: random(0, canvasWidth),
+                        y: random(0, canvasHeight),
+                        radius: random(1.2, 3.5),
+                        speed: random(0.03, 0.15),
+                        brightness: random(0.5, 1.0),
+                        phase: random(0, 2 * Math.PI)
+                    });
+                }
+            }
+
+            // redimensiona o canvas e reposiciona elementos proporcionalmente
+            function resizeCanvas() {
+                const oldW = canvasWidth || window.innerWidth;
+                const oldH = canvasHeight || window.innerHeight;
+                canvasWidth = window.innerWidth;
+                canvasHeight = window.innerHeight;
+
+                canvas.width = canvasWidth;
+                canvas.height = canvasHeight;
+
+                // escala bolhas e estrelas proporcionalmente (manter posição relativa)
+                if (oldW > 0 && oldH > 0) {
+                    const scaleX = canvasWidth / oldW;
+                    const scaleY = canvasHeight / oldH;
+
+                    bubbles.forEach(b => {
+                        b.x *= scaleX;
+                        b.y *= scaleY;
+                        // evita que fiquem fora dos limites (margem pequena)
+                        b.x = Math.min(canvasWidth - 10, Math.max(10, b.x));
+                        b.y = Math.min(canvasHeight - 10, Math.max(10, b.y));
+                    });
+
+                    stars.forEach(s => {
+                        s.x *= scaleX;
+                        s.y *= scaleY;
+                    });
+                } else {
+                    initStars(100);
+                }
+
+                // reposiciona hint
+                // (já está em fixed bottom, nada a fazer)
+            }
+
+            // ----- spawn de uma nova bolha (só se jogo ativo) -----
+            function spawnBubble() {
+                if (gameState !== 'playing') return;
+                if (bubbles.length >= MAX_BUBBLES) return;
+
+                const radius = random(BASE_BUBBLE_RADIUS.min, BASE_BUBBLE_RADIUS.max);
+                const color = COLOR_PALETTE[Math.floor(Math.random() * COLOR_PALETTE.length)];
+                const angle = random(0, 2 * Math.PI);
+                const speed = random(0.2, 0.9) * DRIFT_FORCE;
+
+                const x = random(radius * 1.5, canvasWidth - radius * 1.5);
+                const y = random(radius * 1.5, canvasHeight - radius * 1.5);
+
+                bubbles.push({
+                    x, y,
+                    baseRadius: radius,
+                    currentRadius: radius,
+                    color,
+                    vx: Math.cos(angle) * speed,
+                    vy: Math.sin(angle) * speed,
+                    birth: performance.now(),
+                    maxAge: BUBBLE_MAX_AGE,
+                    highlight: random(0.4, 0.7) // posição do brilho interno
+                });
+            }
+
+            // ----- atualizar bolhas (idade, movimento, remoção) -----
+            function updateBubbles(now) {
+                for (let i = bubbles.length - 1; i >= 0; i--) {
+                    const b = bubbles[i];
+                    const age = (now - b.birth) / b.maxAge;
+                    if (age >= 1.0) {
+                        // bolha expirou: perde vida
+                        if (gameState === 'playing') {
+                            lives--;
+                            if (lives <= 0) {
+                                gameState = 'gameover';
+                                lives = 0;
+                            }
+                        }
+                        bubbles.splice(i, 1);
+                        continue;
+                    }
+
+                    // encolhe com o tempo (fica menor e some)
+                    b.currentRadius = b.baseRadius * (1 - age * 0.92); // não some completamente antes do fim
+
+                    // movimento suave (deriva)
+                    b.x += b.vx;
+                    b.y += b.vy;
+
+                    // suaves bordas (quicar suave para não sumir)
+                    if (b.x < b.currentRadius) { b.x = b.currentRadius; b.vx *= -0.7; }
+                    if (b.x > canvasWidth - b.currentRadius) { b.x = canvasWidth - b.currentRadius; b.vx *= -0.7; }
+                    if (b.y < b.currentRadius) { b.y = b.currentRadius; b.vy *= -0.7; }
+                    if (b.y > canvasHeight - b.currentRadius) { b.y = canvasHeight - b.currentRadius; b.vy *= -0.7; }
+
+                    // pequeno atrito para não acumular velocidade
+                    b.vx *= 0.998;
+                    b.vy *= 0.998;
+                }
+            }
+
+            // ----- partículas de explosão (visual lindo) -----
+            function createPopParticles(px, py, baseColor) {
+                for (let i = 0; i < PARTICLE_COUNT_PER_POP; i++) {
+                    const angle = random(0, 2 * Math.PI);
+                    const speed = random(1.8, 4.5);
+                    const vx = Math.cos(angle) * speed;
+                    const vy = Math.sin(angle) * speed;
+                    const size = random(4, 12);
+                    const life = 1.0;
+                    particles.push({
+                        x: px, y: py,
+                        vx, vy,
+                        size,
+                        color: baseColor,
+                        life,
+                        fade: random(0.01, 0.02) // por frame
+                    });
+                }
+            }
+
+            function updateParticles() {
+                for (let i = particles.length - 1; i >= 0; i--) {
+                    const p = particles[i];
+                    p.x += p.vx;
+                    p.y += p.vy;
+                    p.vy += 0.08; // gravidade suave
+                    p.vx *= 0.99;
+                    p.vy *= 0.99;
+                    p.life -= 0.008; // desvanecer
+                    if (p.life <= 0.02 || p.y > canvasHeight + 30) {
+                        particles.splice(i, 1);
+                    }
+                }
+                // limitar quantidade de partículas
+                if (particles.length > MAX_PARTICLES) {
+                    particles = particles.slice(-MAX_PARTICLES);
+                }
+            }
+
+            // ----- desenho (toda a magia visual) -----
+            function drawBackground(now) {
+                // gradiente base noturno
+                const grad = ctx.createLinearGradient(0, 0, canvasWidth * 0.8, canvasHeight);
+                grad.addColorStop(0, '#12122b');
+                grad.addColorStop(0.5, '#1d1f3a');
+                grad.addColorStop(1, '#2a2b4a');
+                ctx.fillStyle = grad;
+                ctx.fillRect(0, 0, canvasWidth, canvasHeight);
+
+                // estrelas cintilantes
+                stars.forEach(s => {
+                    const twinkle = Math.sin(now * 0.002 + s.phase) * 0.25 + 0.75;
+                    ctx.globalAlpha = s.brightness * twinkle * 0.9;
+                    ctx.beginPath();
+                    ctx.arc(s.x, s.y, s.radius, 0, 2 * Math.PI);
+                    ctx.fillStyle = '#fff9e6';
+                    ctx.shadowColor = '#b0c6ff';
+                    ctx.shadowBlur = 12;
+                    ctx.fill();
+                });
+                ctx.shadowBlur = 0;
+                ctx.globalAlpha = 1.0;
+            }
+
+            function drawBubbles() {
+                for (let b of bubbles) {
+                    // brilho exterior
+                    ctx.shadowColor = b.color;
+                    ctx.shadowBlur = 25;
+                    // gradiente esférico
+                    const gradient = ctx.createRadialGradient(
+                        b.x - b.currentRadius * 0.25,
+                        b.y - b.currentRadius * 0.2,
+                        b.currentRadius * 0.2,
+                        b.x,
+                        b.y,
+                        b.currentRadius * 1.2
+                    );
+                    gradient.addColorStop(0, '#ffffff');
+                    gradient.addColorStop(0.4, b.color);
+                    gradient.addColorStop(1, '#2a2a4a');
+
+                    ctx.beginPath();
+                    ctx.arc(b.x, b.y, b.currentRadius, 0, 2 * Math.PI);
+                    ctx.fillStyle = gradient;
+                    ctx.fill();
+
+                    // pequeno brilho especular
+                    ctx.shadowBlur = 10;
+                    ctx.beginPath();
+                    ctx.arc(b.x - b.currentRadius * 0.15, b.y - b.currentRadius * 0.15, b.currentRadius * 0.25, 0, 2 * Math.PI);
+                    ctx.fillStyle = 'rgba(255, 255, 255, 0.4)';
+                    ctx.fill();
+
+                    // borda sutil
+                    ctx.shadowBlur = 15;
+                    ctx.strokeStyle = 'rgba(255,255,240,0.3)';
+                    ctx.lineWidth = 1.5;
+                    ctx.beginPath();
+                    ctx.arc(b.x, b.y, b.currentRadius - 1, 0, 2 * Math.PI);
+                    ctx.stroke();
+                }
+                ctx.shadowBlur = 0;
+            }
+
+            function drawParticles() {
+                for (let p of particles) {
+                    ctx.globalAlpha = p.life * 0.9;
+                    ctx.shadowColor = p.color;
+                    ctx.shadowBlur = 12;
+                    ctx.beginPath();
+                    ctx.arc(p.x, p.y, p.size * p.life * 0.8, 0, 2 * Math.PI);
+                    ctx.fillStyle = p.color;
+                    ctx.fill();
+                }
+                ctx.globalAlpha = 1.0;
+                ctx.shadowBlur = 0;
+            }
+
+            function drawUI() {
+                // Placar e vidas (com sombra elegante)
+                ctx.shadowColor = '#ffffff40';
+                ctx.shadowBlur = 16;
+                ctx.font = '600 40px "Segoe UI", "Poppins", system-ui, sans-serif';
+                ctx.fillStyle = '#f8f0ff';
+                ctx.fillText(`✨ ${score}`, 28, 68);
+
+                // vidas (corações)
+                ctx.font = '38px "Segoe UI", "Poppins", "Arial Unicode MS", sans-serif';
+                const heartFull = '❤️';
+                const heartLost = '🤍';
+                let heartStr = '';
+                for (let i = 0; i < MAX_LIVES; i++) {
+                    heartStr += i < lives ? heartFull : heartLost;
+                }
+                ctx.fillStyle = '#ffc2d9';
+                ctx.shadowColor = '#ff9fcf';
+                ctx.shadowBlur = 22;
+                ctx.fillText(heartStr, canvasWidth - 170, 70);
+                ctx.shadowBlur = 0;
+            }
+
+            function drawStartScreen(now) {
+                drawBackground(now);
+                // título
+                ctx.shadowColor = '#a4b0ff';
+                ctx.shadowBlur = 32;
+                ctx.font = '500 52px "Segoe UI", "Poppins", sans-serif';
+                ctx.fillStyle = '#f2eaff';
+                ctx.textAlign = 'center';
+                ctx.fillText('LUMINA POP', canvasWidth/2, canvasHeight * 0.3);
+
+                ctx.font = '300 20px sans-serif';
+                ctx.fillStyle = '#cbd5ff';
+                ctx.fillText('toque suave · bolhas etéreas', canvasWidth/2, canvasHeight * 0.4);
+
+                // botão iniciar
+                const btnW = 240, btnH = 76;
+                const btnX = canvasWidth/2 - btnW/2;
+                const btnY = canvasHeight * 0.6;
+                startButtonRect = { x: btnX, y: btnY, w: btnW, h: btnH };
+
+                // gradiente do botão
+                const grd = ctx.createLinearGradient(btnX, btnY, btnX + btnW, btnY + btnH);
+                grd.addColorStop(0, '#9f8eff');
+                grd.addColorStop(0.6, '#7a6cd0');
+                ctx.shadowBlur = 40;
+                ctx.shadowColor = '#b7a2ff';
+                ctx.fillStyle = grd;
+                ctx.beginPath();
+                ctx.roundRect(btnX, btnY, btnW, btnH, 42);
+                ctx.fill();
+
+                ctx.shadowBlur = 16;
+                ctx.font = '600 30px "Segoe UI", sans-serif';
+                ctx.fillStyle = '#ffffff';
+                ctx.fillText('✨ começar', canvasWidth/2, btnY + 48);
+                ctx.textAlign = 'left';
+            }
+
+            function drawGameOverScreen() {
+                // escurece fundo com overlay
+                ctx.fillStyle = 'rgba(8, 6, 20, 0.7)';
+                ctx.fillRect(0, 0, canvasWidth, canvasHeight);
+
+                ctx.shadowColor = '#b7b0ff';
+                ctx.shadowBlur = 30;
+                ctx.font = '500 56px "Segoe UI", sans-serif';
+                ctx.fillStyle = '#ffffff';
+                ctx.textAlign = 'center';
+                ctx.fillText('game over', canvasWidth/2, canvasHeight * 0.35);
+                ctx.font = '400 40px sans-serif';
+                ctx.fillStyle = '#e3d5ff';
+                ctx.fillText(`pontuação: ${score}`, canvasWidth/2, canvasHeight * 0.48);
+
+                // botão jogar novamente
+                const btnW = 260, btnH = 80;
+                const btnX = canvasWidth/2 - btnW/2;
+                const btnY = canvasHeight * 0.65;
+                restartButtonRect = { x: btnX, y: btnY, w: btnW, h: btnH };
+
+                const grd = ctx.createLinearGradient(btnX, btnY, btnX + btnW, btnY + btnH);
+                grd.addColorStop(0, '#cfb3ff');
+                grd.addColorStop(0.7, '#9d86e0');
+                ctx.shadowBlur = 45;
+                ctx.fillStyle = grd;
+                ctx.beginPath();
+                ctx.roundRect(btnX, btnY, btnW, btnH, 50);
+                ctx.fill();
+
+                ctx.font = '500 34px "Segoe UI", sans-serif';
+                ctx.fillStyle = 'white';
+                ctx.fillText('♻️ jogar', canvasWidth/2, btnY + 52);
+                ctx.textAlign = 'left';
+                ctx.shadowBlur = 0;
+            }
+
+            // helper roundRect
+            CanvasRenderingContext2D.prototype.roundRect = function(x, y, w, h, r) {
+                if (w < 2 * r) r = w / 2;
+                if (h < 2 * r) r = h / 2;
+                this.moveTo(x + r, y);
+                this.lineTo(x + w - r, y);
+                this.quadraticCurveTo(x + w, y, x + w, y + r);
+                this.lineTo(x + w, y + h - r);
+                this.quadraticCurveTo(x + w, y + h, x + w - r, y + h);
+                this.lineTo(x + r, y + h);
+                this.quadraticCurveTo(x, y + h, x, y + h - r);
+                this.lineTo(x, y + r);
+                this.quadraticCurveTo(x, y, x + r, y);
+                return this;
+            };
+
+            // ----- lógica de toque -----
+            function handleTouchStart(e) {
+                e.preventDefault();  // essencial para mobile
+                const rect = canvas.getBoundingClientRect();
+                const scaleX = canvas.width / rect.width;
+                const scaleY = canvas.height / rect.height;
+                let clientX, clientY;
+
+                if (e.touches) {
+                    clientX = e.touches[0].clientX;
+                    clientY = e.touches[0].clientY;
+                } else {
+                    clientX = e.clientX;
+                    clientY = e.clientY;
+                }
+
+                const canvasX = (clientX - rect.left) * scaleX;
+                const canvasY = (clientY - rect.top) * scaleY;
+
+                if (gameState === 'start') {
+                    // verifica botão iniciar
+                    const btn = startButtonRect;
+                    if (canvasX >= btn.x && canvasX <= btn.x + btn.w &&
+                        canvasY >= btn.y && canvasY <= btn.y + btn.h) {
+                        // começar jogo
+                        gameState = 'playing';
+                        score = 0;
+                        lives = MAX_LIVES;
+                        bubbles = [];
+                        particles = [];
+                        lastSpawnTime = performance.now();
+                        spawnInterval = INIT_SPAWN_INTERVAL;
+                        hintEl.style.opacity = '0.3';
+                    }
+                }
+                else if (gameState === 'playing') {
+                    // detectar bolha tocada (a mais próxima dentro do raio)
+                    let bestBubble = null;
+                    let bestDist = Infinity;
+
+                    for (let i = 0; i < bubbles.length; i++) {
+                        const b = bubbles[i];
+                        const dx = canvasX - b.x;
+                        const dy = canvasY - b.y;
+                        const dist = Math.sqrt(dx*dx + dy*dy);
+                        if (dist <= b.currentRadius && dist < bestDist) {
+                            bestDist = dist;
+                            bestBubble = b;
+                        }
+                    }
+
+                    if (bestBubble) {
+                        // pop!
+                        const index = bubbles.indexOf(bestBubble);
+                        if (index !== -1) {
+                            const popped = bubbles[index];
+                            bubbles.splice(index, 1);
+                            score++;
+                            createPopParticles(popped.x, popped.y, popped.color);
+                            // dificuldade progressiva: spawn mais rápido
+                            spawnInterval = Math.max(MIN_SPAWN_INTERVAL, INIT_SPAWN_INTERVAL - score * 9);
+                        }
+                    }
+                }
+                else if (gameState === 'gameover') {
+                    const btn = restartButtonRect;
+                    if (canvasX >= btn.x && canvasX <= btn.x + btn.w &&
+                        canvasY >= btn.y && canvasY <= btn.y + btn.h) {
+                        // reiniciar
+                        gameState = 'playing';
+                        score = 0;
+                        lives = MAX_LIVES;
+                        bubbles = [];
+                        particles = [];
+                        lastSpawnTime = performance.now();
+                        spawnInterval = INIT_SPAWN_INTERVAL;
+                        hintEl.style.opacity = '0.8';
+                    }
+                }
+            }
+
+            // ----- loop principal -----
+            function gameLoop(now) {
+                if (!lastFrameTime) lastFrameTime = now;
+                const delta = Math.min(100, now - lastFrameTime); // segurança
+
+                if (gameState === 'playing') {
+                    // spawn temporal
+                    if (now - lastSpawnTime > spawnInterval) {
+                        spawnBubble();
+                        lastSpawnTime = now;
+                    }
+
+                    updateBubbles(now);
+                    updateParticles();
+
+                    // verifica game over por vidas
+                    if (lives <= 0) {
+                        gameState = 'gameover';
+                    }
+                }
+
+                // desenho
+                if (gameState === 'start') {
+                    drawStartScreen(now);
+                } else if (gameState === 'playing') {
+                    drawBackground(now);
+                    drawBubbles();
+                    drawParticles();
+                    drawUI();
+                } else if (gameState === 'gameover') {
+                    drawBackground(now);
+                    drawBubbles();      // bolhas congelam, mas podemos mostrar as restantes? melhor limpar?
+                    // mas vamos desenhar por cima a tela de gameover
+                    drawGameOverScreen();
+                }
+
+                lastFrameTime = now;
+                animFrame = requestAnimationFrame(gameLoop);
+            }
+
+            // ----- eventos e inicialização -----
+            window.addEventListener('resize', () => {
+                resizeCanvas();
+                // reposiciona hint
+            });
+
+            canvas.addEventListener('touchstart', handleTouchStart, { passive: false });
+            canvas.addEventListener('mousedown', handleTouchStart); // desktop
+
+            // evitar menu de contexto e gestos
+            canvas.addEventListener('contextmenu', (e) => e.preventDefault());
+
+            // arranca tudo
+            resizeCanvas();
+            initStars(110);
+            lastSpawnTime = performance.now();
+            animFrame = requestAnimationFrame(gameLoop);
+
+            // esconde hint ao iniciar jogo (opcional)
+            // (já está sendo alterado no start)
+        })();
+    </script>
+</body>
+</html>
